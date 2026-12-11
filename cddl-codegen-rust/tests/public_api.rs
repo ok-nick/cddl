@@ -386,3 +386,15 @@ fn explicit_cbor_tags_have_encoding_adapters() {
       .unwrap();
   assert!(!output.contains("Tagged<37"));
 }
+
+#[test]
+fn merged_choices_keep_every_choice_doc() {
+  let generated = generate_rust_code(
+    "; Doc for a.\nu = tstr .regexp \"a\"\n; Doc for b.\nu /= tstr .regexp \"b\"\n",
+  )
+  .unwrap();
+
+  assert_eq!(generated.matches("Tstr(String)").count(), 1, "{generated}");
+  assert!(generated.contains("Doc for a."), "{generated}");
+  assert!(generated.contains("Doc for b."), "{generated}");
+}

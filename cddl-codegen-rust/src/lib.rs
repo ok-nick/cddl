@@ -3619,12 +3619,25 @@ fn render_type_alias(
 }
 
 fn unique_enum_variants(variants: &[RustEnumVariant]) -> Vec<RustEnumVariant> {
-  let mut seen = BTreeSet::new();
-  let mut unique: Vec<_> = variants
-    .iter()
-    .filter(|v| seen.insert((v.name.clone(), v.inner_type.clone(), v.rename.clone())))
-    .cloned()
-    .collect();
+  // Choices that lower to the same variant are merged into the first one,
+  // which also takes the docs of the others, separated by a blank line.
+  let mut unique: Vec<RustEnumVariant> = Vec::new();
+  for v in variants {
+    let same = |u: &&mut RustEnumVariant| {
+      u.name == v.name && u.inner_type == v.inner_type && u.rename == v.rename
+    };
+    match unique.iter_mut().find(same) {
+      Some(kept) => {
+        if !v.doc.is_empty() && kept.doc != v.doc {
+          if !kept.doc.is_empty() {
+            kept.doc.push(String::new());
+          }
+          kept.doc.extend(v.doc.iter().cloned());
+        }
+      }
+      None => unique.push(v.clone()),
+    }
+  }
   let mut reserved: BTreeSet<_> = unique.iter().map(|v| v.name.clone()).collect();
   let mut used = BTreeSet::new();
   for variant in &mut unique {
@@ -4187,7 +4200,7 @@ mod tests {
   }
 
   #[test]
-  fn deduplication_ignores_docs_but_preserves_distinct_payloads() {
+  fn deduplication_merges_docs_and_preserves_distinct_payloads() {
     let first = RustEnumVariant {
       name: "Value".into(),
       inner_type: Some("String".into()),
@@ -4200,7 +4213,15 @@ mod tests {
     distinct.inner_type = Some("u64".into());
     let unique = unique_enum_variants(&[first.clone(), distinct, duplicate]);
     assert_eq!(unique.len(), 2);
-    assert_eq!(unique[0], first);
+    assert_eq!(unique[0].name, first.name);
+    assert_eq!(
+      unique[0].doc,
+      vec![
+        "First alternative".to_string(),
+        String::new(),
+        "Second alternative".to_string()
+      ]
+    );
     assert_eq!(unique[1].name, "Value2");
     assert_eq!(unique[1].inner_type.as_deref(), Some("u64"));
   }
