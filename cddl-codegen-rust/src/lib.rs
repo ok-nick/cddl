@@ -107,7 +107,7 @@ pub(crate) const DEFAULT_ANY_TYPE: &str = "serde_json::Value";
 
 /// A generated Rust type definition.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum RustTypeDef {
+pub enum RustTypeDef {
   Struct {
     name: String,
     fields: Vec<RustField>,
@@ -129,7 +129,7 @@ pub(crate) enum RustTypeDef {
 
 /// A field within a generated Rust struct.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RustField {
+pub struct RustField {
   pub name: String,
   pub original_name: String,
   /// Original containing rule, retained when fields move into group helpers.
@@ -155,7 +155,7 @@ pub(crate) struct RustField {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Encoding {
+pub enum Encoding {
   Bytes,
   Tag(TaggedPrelude),
   ExplicitTag(u64, Option<Box<Encoding>>),
@@ -351,7 +351,7 @@ fn apply_field_encodings(
 /// RFC 8610 Appendix D defines these as `#6.N(...)`. The generated Rust type is
 /// the *inner* type, with a serde helper that applies the tag on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TaggedPrelude {
+pub struct TaggedPrelude {
   /// The CDDL identifier, e.g. `tdate`.
   pub ident: &'static str,
   /// The CBOR tag number, e.g. 0 for `tdate`.
@@ -413,7 +413,7 @@ pub(crate) fn tagged_prelude(ident: &str) -> Option<TaggedPrelude> {
 
 /// A variant within a generated Rust enum.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RustEnumVariant {
+pub struct RustEnumVariant {
   pub name: String,
   pub inner_type: Option<String>,
   pub doc: Vec<String>,
@@ -751,12 +751,28 @@ pub fn generate_rust_code_from_ast(
   source: &str,
   opts: &CodegenOptions,
 ) -> Result<String, CodegenError> {
+  let type_defs = collect_type_defs_from_ast(cddl, source, opts)?;
+  render_type_defs(&type_defs, opts)
+}
+
+/// Collect the Rust type definitions for all rules in a parsed CDDL AST,
+/// without rendering them.
+///
+/// Runs the same pipeline as [`generate_rust_code_from_ast`] up to (but not
+/// including) rendering, so callers can inspect or adjust the definitions and
+/// then pass them to [`render_type_defs`]. See [`generate_rust_code_from_ast`]
+/// for the `source` contract.
+pub fn collect_type_defs_from_ast(
+  cddl: &CDDL<'_>,
+  source: &str,
+  opts: &CodegenOptions,
+) -> Result<Vec<RustTypeDef>, CodegenError> {
   let comments = CommentMap::new(source);
   let mut type_defs = collect_type_defs(cddl, &comments, opts)?;
   apply_options(&mut type_defs, opts);
   append_fundamental_aliases(cddl, &mut type_defs, opts, true)?;
   apply_alias_encodings(cddl, &mut type_defs, opts, None)?;
-  render_type_defs(&type_defs, opts)
+  Ok(type_defs)
 }
 
 /// Generate Rust source code for a single named rule in a parsed CDDL AST.
@@ -2806,7 +2822,10 @@ fn needs_explicit_tags(defs: &[RustTypeDef]) -> bool {
   })
 }
 
-fn render_type_defs(defs: &[RustTypeDef], opts: &CodegenOptions) -> Result<String, CodegenError> {
+pub fn render_type_defs(
+  defs: &[RustTypeDef],
+  opts: &CodegenOptions,
+) -> Result<String, CodegenError> {
   let mut output = String::new();
   let key_aliases = known_type_aliases(defs);
 

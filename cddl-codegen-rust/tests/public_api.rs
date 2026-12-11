@@ -1,7 +1,8 @@
 use cddl_codegen_rust::cddl::parser::cddl_from_str;
 use cddl_codegen_rust::{
-  generate_rust_code, generate_rust_code_for_rule, generate_rust_code_for_rule_from_ast,
-  generate_rust_code_from_ast, generate_rust_code_with_options, CodegenError, CodegenOptions,
+  collect_type_defs_from_ast, generate_rust_code, generate_rust_code_for_rule,
+  generate_rust_code_for_rule_from_ast, generate_rust_code_from_ast,
+  generate_rust_code_with_options, render_type_defs, CodegenError, CodegenOptions, RustTypeDef,
 };
 
 #[test]
@@ -42,6 +43,27 @@ fn generates_from_a_caller_managed_ast() {
   let generated = generate_rust_code_from_ast(&cddl, source, &CodegenOptions::default()).unwrap();
 
   assert!(generated.contains("pub struct Person"));
+}
+
+#[test]
+fn collected_type_defs_render_like_the_ast_api() {
+  let source = "person = { name: tstr, ? age: uint }";
+  let cddl = cddl_from_str(source, false).unwrap();
+  let options = CodegenOptions::default();
+  let defs = collect_type_defs_from_ast(&cddl, source, &options).unwrap();
+
+  let fields = defs.iter().find_map(|def| match def {
+    RustTypeDef::Struct { name, fields, .. } if name == "Person" => Some(fields),
+    _ => None,
+  });
+  let fields = fields.expect("a `Person` struct");
+  assert_eq!(fields.len(), 2);
+  assert!(fields.iter().any(|f| f.name == "age" && f.is_optional));
+
+  assert_eq!(
+    render_type_defs(&defs, &options).unwrap(),
+    generate_rust_code_from_ast(&cddl, source, &options).unwrap()
+  );
 }
 
 #[test]
