@@ -1,0 +1,15 @@
+; Tagged types (`tdate` is `#6.0(tstr)`) inside type choices and group
+; choices, which generate untagged enums.
+
+; A tagged type as a type choice alternative.
+when = tdate / time-map
+time-map = { "value": tdate }
+
+; A group choice whose alternatives contain tagged types.
+action = {
+  "name": tstr,
+  (exact-time // range-time),
+}
+
+exact-time = ( ? "when": tdate )
+range-time = ( ? "start": tdate, ? "end": tdate )

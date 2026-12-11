@@ -301,25 +301,65 @@ fn apply_alias_encodings(
     .unwrap_or_default()
     .iter()
     .filter_map(|def| match def {
-      RustTypeDef::Struct { name, .. } => Some(name.clone()),
+      RustTypeDef::Struct { name, .. } | RustTypeDef::Enum { name, .. } => Some(name.clone()),
       _ => None,
     })
     .collect();
   for def in defs {
-    if let RustTypeDef::Struct { name, fields, .. } = def {
-      if root.is_some() && root != Some(name.as_str()) && !helper_names.contains(name) {
-        continue;
-      }
-      let metadata_fields = metadata.iter().find_map(|def| match def {
-        RustTypeDef::Struct {
-          name: metadata_name,
-          fields,
-          ..
-        } if metadata_name == name => Some(fields),
-        _ => None,
-      });
-      apply_field_encodings(name, fields, metadata_fields, opts, &aliases)?;
+    let name = match def {
+      RustTypeDef::Struct { name, .. } | RustTypeDef::Enum { name, .. } => name.clone(),
+      RustTypeDef::TypeAlias { .. } => continue,
+    };
+    if root.is_some() && root != Some(name.as_str()) && !helper_names.contains(&name) {
+      continue;
     }
+    match def {
+      RustTypeDef::Struct { fields, .. } => {
+        let metadata_fields = metadata.iter().find_map(|def| match def {
+          RustTypeDef::Struct {
+            name: metadata_name,
+            fields,
+            ..
+          } if *metadata_name == name => Some(fields),
+          _ => None,
+        });
+        apply_field_encodings(&name, fields, metadata_fields, opts, &aliases)?;
+      }
+      RustTypeDef::Enum { variants, .. } => {
+        let metadata_variants = metadata
+          .iter()
+          .find_map(|def| match def {
+            RustTypeDef::Enum {
+              name: metadata_name,
+              variants,
+              ..
+            } if *metadata_name == name => Some(variants),
+            _ => None,
+          })
+          .filter(|metadata| metadata.len() == variants.len());
+        apply_variant_encodings(variants, metadata_variants, &aliases)?;
+      }
+      RustTypeDef::TypeAlias { .. } => {}
+    }
+  }
+  Ok(())
+}
+
+/// Give each choice variant whose payload is a tagged or byte-string type the
+/// same encoding a field of that type gets, so the tag is written and read.
+fn apply_variant_encodings(
+  variants: &mut [RustEnumVariant],
+  metadata_variants: Option<&Vec<RustEnumVariant>>,
+  aliases: &AliasMap,
+) -> Result<(), CodegenError> {
+  for (i, variant) in variants.iter_mut().enumerate() {
+    let Some(inner) = variant.inner_type.as_deref() else {
+      continue;
+    };
+    let encoding_type = metadata_variants
+      .and_then(|metadata| metadata[i].inner_type.as_deref())
+      .unwrap_or(inner);
+    variant.encoding = alias_encoding(encoding_type, aliases, &mut Vec::new())?;
   }
   Ok(())
 }
@@ -420,6 +460,9 @@ pub struct RustEnumVariant {
   /// The CDDL string literal this variant corresponds to, used to emit a
   /// `#[serde(rename = ...)]` attribute when it differs from the variant name.
   pub rename: Option<String>,
+  /// How the payload is encoded when plain serde isn't enough, such as the
+  /// CBOR tag of a `tdate` payload. Set like a field's encoding.
+  pub encoding: Option<Encoding>,
 }
 
 /// Clean a slice of raw comment texts (each the substring following `;`) into
@@ -930,6 +973,14 @@ fn render_fundamental_alias(
   Ok(target)
 }
 
+fn matching_name(def: &RustTypeDef) -> &str {
+  match def {
+    RustTypeDef::Struct { name, .. }
+    | RustTypeDef::TypeAlias { name, .. }
+    | RustTypeDef::Enum { name, .. } => name,
+  }
+}
+
 fn render_single_type(
   output: &mut String,
   matching: &RustTypeDef,
@@ -965,6 +1016,7 @@ fn render_single_type(
         needs_tag_adapters(&scoped_defs),
         needs_explicit_tags(&scoped_defs),
       )?;
+      let carrying = tag_carrying_types(&scoped_defs);
       render_struct(
         output,
         emit_name,
@@ -973,6 +1025,7 @@ fn render_single_type(
         &tag_mod,
         opts,
         *deny_unknown_fields,
+        &carrying,
       )?;
       if !group_helpers.is_empty() {
         writeln!(
@@ -997,6 +1050,7 @@ fn render_single_type(
               &format!("super::{}", tag_mod),
               opts,
               *deny_unknown_fields,
+              &carrying,
             )?;
           }
           RustTypeDef::Enum {
@@ -1013,6 +1067,8 @@ fn render_single_type(
               opts,
               key_aliases,
               *group_choice,
+              &format!("super::{}", tag_mod),
+              &carrying,
             )?;
           }
           RustTypeDef::TypeAlias { .. } => {}
@@ -1031,6 +1087,24 @@ fn render_single_type(
       group_choice,
       ..
     } => {
+      let suffix = if opts.fundamental_aliases {
+        exact_name.to_string()
+      } else {
+        to_snake_case(emit_name)
+      };
+      let tag_mod = format!("{}_{}", TAG_HELPER_MOD, suffix);
+      let scoped_defs = [matching.clone()];
+      render_tag_helpers(
+        output,
+        &tag_mod,
+        &collect_tags(&scoped_defs),
+        needs_tag_adapters(&scoped_defs),
+        needs_explicit_tags(&scoped_defs),
+      )?;
+      let mut carrying = tag_carrying_types(&scoped_defs);
+      if carrying.remove(matching_name(matching)) {
+        carrying.insert(emit_name.to_string());
+      }
       render_enum(
         output,
         emit_name,
@@ -1039,6 +1113,8 @@ fn render_single_type(
         opts,
         key_aliases,
         *group_choice,
+        &tag_mod,
+        &carrying,
       )?;
     }
   }
@@ -1492,6 +1568,7 @@ fn type_choice_to_variant(
         Some(variant_name.clone())
       };
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: inner,
         doc,
@@ -1499,6 +1576,7 @@ fn type_choice_to_variant(
       })
     }
     Type2::TextValue { value, .. } => Ok(RustEnumVariant {
+      encoding: None,
       name: to_pascal_case(value),
       inner_type: None,
       doc,
@@ -1511,6 +1589,7 @@ fn type_choice_to_variant(
         format!("N{}", value)
       };
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: None,
         doc,
@@ -1518,12 +1597,14 @@ fn type_choice_to_variant(
       })
     }
     Type2::UintValue { value, .. } => Ok(RustEnumVariant {
+      encoding: None,
       name: format!("N{}", value),
       inner_type: None,
       doc,
       rename: None,
     }),
     Type2::FloatValue { value, .. } => Ok(RustEnumVariant {
+      encoding: None,
       name: format!("F{}", value.to_string().replace(['.', '-'], "_")),
       inner_type: None,
       doc,
@@ -1547,6 +1628,7 @@ fn type_choice_to_variant(
           .join("")
       };
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: None,
         doc,
@@ -1554,6 +1636,7 @@ fn type_choice_to_variant(
       })
     }
     Type2::Array { .. } => Ok(RustEnumVariant {
+      encoding: None,
       name: "Array".to_string(),
       inner_type: Some("Vec<()>".to_string()),
       doc,
@@ -1563,6 +1646,7 @@ fn type_choice_to_variant(
       let rust_type = type_to_rust_string(pt, opts)?;
       let variant_name = to_pascal_case(&rust_type);
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: Some(rust_type),
         doc,
@@ -1570,6 +1654,7 @@ fn type_choice_to_variant(
       })
     }
     _ => Ok(RustEnumVariant {
+      encoding: None,
       name: "Unknown".to_string(),
       inner_type: None,
       doc,
@@ -1829,6 +1914,7 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
         deny_unknown_fields: true,
       });
       variants.push(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: Some(payload),
         doc: Vec::new(),
@@ -2354,6 +2440,7 @@ fn group_entry_to_variant(
       };
       let inner = type_to_rust_string(&ge.entry_type, opts)?;
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name,
         inner_type: Some(inner),
         doc,
@@ -2365,6 +2452,7 @@ fn group_entry_to_variant(
       let variant_name = to_pascal_case(ge.name.ident);
       let inner = cddl_ident_to_rust_type(ge.name.ident, opts);
       Ok(RustEnumVariant {
+        encoding: None,
         name: variant_name.clone(),
         inner_type: if is_prelude_type(ge.name.ident) {
           Some(inner)
@@ -2376,6 +2464,7 @@ fn group_entry_to_variant(
       })
     }
     GroupEntry::InlineGroup { .. } => Ok(RustEnumVariant {
+      encoding: None,
       name: "Group".to_string(),
       inner_type: None,
       doc: Vec::new(),
@@ -2786,18 +2875,30 @@ fn render_optional_tag_deserialize_fn(
 }
 
 /// Collect the distinct CBOR tags referenced by a set of generated types.
+/// The encodings a type definition applies: those of its struct fields and
+/// of its enum variants.
+fn def_encodings(def: &RustTypeDef) -> Box<dyn Iterator<Item = &Encoding> + '_> {
+  match def {
+    RustTypeDef::Struct { fields, .. } => {
+      Box::new(fields.iter().filter_map(|f| f.encoding.as_ref()))
+    }
+    RustTypeDef::Enum { variants, .. } => {
+      Box::new(variants.iter().filter_map(|v| v.encoding.as_ref()))
+    }
+    RustTypeDef::TypeAlias { .. } => Box::new(std::iter::empty()),
+  }
+}
+
 fn collect_tags(defs: &[RustTypeDef]) -> Vec<TaggedPrelude> {
   let mut tags: Vec<TaggedPrelude> = Vec::new();
   for def in defs {
+    for encoding in def_encodings(def) {
+      encoding.tags(&mut tags);
+    }
     if let RustTypeDef::Struct { fields, .. } = def {
-      for field in fields {
-        if let Some(encoding) = &field.encoding {
-          encoding.tags(&mut tags);
-        }
-        if let Some(t) = field.tag {
-          if !tags.iter().any(|existing| existing.ident == t.ident) {
-            tags.push(t);
-          }
+      for t in fields.iter().filter_map(|field| field.tag) {
+        if !tags.iter().any(|existing| existing.ident == t.ident) {
+          tags.push(t);
         }
       }
     }
@@ -2806,18 +2907,10 @@ fn collect_tags(defs: &[RustTypeDef]) -> Vec<TaggedPrelude> {
 }
 
 fn needs_tag_adapters(defs: &[RustTypeDef]) -> bool {
-  defs.iter().any(|def| {
-    if let RustTypeDef::Struct { fields, .. } = def {
-      fields.iter().any(|field| {
-        let mut tags = Vec::new();
-        if let Some(encoding) = &field.encoding {
-          encoding.tags(&mut tags);
-        }
-        !tags.is_empty()
-      })
-    } else {
-      false
-    }
+  defs.iter().flat_map(def_encodings).any(|encoding| {
+    let mut tags = Vec::new();
+    encoding.tags(&mut tags);
+    !tags.is_empty()
   })
 }
 
@@ -2829,13 +2922,60 @@ fn needs_explicit_tags(defs: &[RustTypeDef]) -> bool {
       _ => false,
     }
   }
-  defs.iter().any(|def| match def {
-    RustTypeDef::Struct { fields, .. } => fields
-      .iter()
-      .filter_map(|f| f.encoding.as_ref())
-      .any(contains),
-    _ => false,
-  })
+  defs.iter().flat_map(def_encodings).any(contains)
+}
+
+/// Whether the Rust type `ty` mentions any of `names`.
+fn references(ty: &str, names: &BTreeSet<String>) -> bool {
+  ty.split(|c: char| !c.is_alphanumeric() && c != '_')
+    .any(|token| names.contains(token))
+}
+
+/// Names of the generated types whose values can contain a CBOR tag, directly
+/// or through the types they reference. serde's untagged and flatten support
+/// buffers values in a representation that can't hold a tag, so these types
+/// decode CBOR through `ciborium::Value` instead.
+fn tag_carrying_types(defs: &[RustTypeDef]) -> BTreeSet<String> {
+  fn has_tag(encoding: &Encoding) -> bool {
+    match encoding {
+      Encoding::Tag(_) | Encoding::ExplicitTag(..) => true,
+      Encoding::Container(_, args) => args.iter().flatten().any(has_tag),
+      Encoding::Bytes => false,
+    }
+  }
+  let mut carrying = BTreeSet::new();
+  loop {
+    let before = carrying.len();
+    for def in defs {
+      let (name, carries) = match def {
+        RustTypeDef::Struct { name, fields, .. } => (
+          name,
+          fields.iter().any(|f| {
+            f.tag.is_some()
+              || f.encoding.as_ref().is_some_and(has_tag)
+              || references(&f.rust_type, &carrying)
+          }),
+        ),
+        RustTypeDef::Enum { name, variants, .. } => (
+          name,
+          variants.iter().any(|v| {
+            v.encoding.as_ref().is_some_and(has_tag)
+              || v
+                .inner_type
+                .as_deref()
+                .is_some_and(|t| references(t, &carrying))
+          }),
+        ),
+        RustTypeDef::TypeAlias { name, target, .. } => (name, references(target, &carrying)),
+      };
+      if carries {
+        carrying.insert(name.clone());
+      }
+    }
+    if carrying.len() == before {
+      return carrying;
+    }
+  }
 }
 
 pub fn render_type_defs(
@@ -2853,6 +2993,7 @@ pub fn render_type_defs(
     needs_tag_adapters(defs),
     needs_explicit_tags(defs),
   )?;
+  let carrying = tag_carrying_types(defs);
 
   for (idx, def) in defs.iter().enumerate() {
     if idx > 0 {
@@ -2873,6 +3014,7 @@ pub fn render_type_defs(
           TAG_HELPER_MOD,
           opts,
           *deny_unknown_fields,
+          &carrying,
         )?;
       }
       RustTypeDef::TypeAlias { name, target, doc } => {
@@ -2892,6 +3034,8 @@ pub fn render_type_defs(
           opts,
           &key_aliases,
           *group_choice,
+          TAG_HELPER_MOD,
+          &carrying,
         )?;
       }
     }
@@ -3029,6 +3173,7 @@ fn validate_group_layout(fields: &[RustField]) -> Result<(), CodegenError> {
   Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_struct(
   output: &mut String,
   name: &str,
@@ -3037,6 +3182,7 @@ fn render_struct(
   tag_mod: &str,
   opts: &CodegenOptions,
   deny_unknown_fields: bool,
+  carrying: &BTreeSet<String>,
 ) -> Result<(), CodegenError> {
   validate_group_layout(fields)?;
   render_doc(output, doc, "")?;
@@ -3062,7 +3208,12 @@ fn render_struct(
   // that drops CBOR tags and cannot dispatch between differently keyed maps, so
   // typed-key entries and integer literal keys decode through a generated map
   // visitor. Group-choice fields use serde's flattened enum handling instead.
-  let custom_de = fields.iter().any(|f| f.flatten || f.integer_key.is_some());
+  // A group choice that can contain a CBOR tag is collected by the same
+  // visitor and decoded from `ciborium::Value`, since flatten would drop tags.
+  let tagged_groups = fields
+    .iter()
+    .any(|f| f.flatten_group && references(&f.rust_type, carrying));
+  let custom_de = tagged_groups || fields.iter().any(|f| f.flatten || f.integer_key.is_some());
   let derives = if custom_de {
     "Clone, Debug, serde::Serialize"
   } else {
@@ -3076,9 +3227,10 @@ fn render_struct(
     writeln!(output, "#[non_exhaustive]")?;
   }
   writeln!(output, "pub struct {} {{", name)?;
-  render_struct_fields(output, name, fields, &field_specs, tag_mod)?;
+  render_struct_fields(output, name, fields, &field_specs, tag_mod, tagged_groups)?;
   if custom_de {
-    render_flatten_deserialize(output, name, fields, &field_specs, tag_mod)?;
+    let ignore_unknown = tagged_groups && !deny_unknown_fields;
+    render_flatten_deserialize(output, name, fields, &field_specs, tag_mod, ignore_unknown)?;
   }
   Ok(())
 }
@@ -3089,9 +3241,10 @@ fn render_struct_fields(
   fields: &[RustField],
   specs: &[Option<String>],
   tag_mod: &str,
+  groups_by_visitor: bool,
 ) -> Result<(), CodegenError> {
   for (field, spec) in fields.iter().zip(specs) {
-    if field.flatten_group {
+    if field.flatten_group && !groups_by_visitor {
       writeln!(
         output,
         "    #[serde(deserialize_with = {:?})]",
@@ -3107,7 +3260,7 @@ fn render_struct_fields(
   for (field, spec) in fields.iter().zip(specs) {
     if let Some(key) = field.integer_key {
       render_integer_field_serializer(output, name, field, key, spec.as_deref(), tag_mod)?;
-    } else if field.flatten_group {
+    } else if field.flatten_group && !groups_by_visitor {
       render_group_field_deserializer(output, name, field)?;
     }
   }
@@ -3233,6 +3386,7 @@ fn render_flatten_deserialize(
   fields: &[RustField],
   specs: &[Option<String>],
   tag_mod: &str,
+  ignore_unknown: bool,
 ) -> Result<(), CodegenError> {
   writeln!(output, "impl<'de> serde::Deserialize<'de> for {} {{", name)?;
   writeln!(
@@ -3240,6 +3394,9 @@ fn render_flatten_deserialize(
     "    fn deserialize<__CddlDeserializer: serde::Deserializer<'de>>(d: __CddlDeserializer) -> Result<Self, __CddlDeserializer::Error> {{"
   )?;
   for (i, (field, spec)) in fields.iter().zip(specs).enumerate() {
+    if field.flatten_group {
+      continue;
+    }
     render_flatten_value_wrapper(output, i, field, spec.clone(), tag_mod)?;
     if let Some(key) = field.integer_key {
       render_literal_key_wrapper(output, i, key)?;
@@ -3255,7 +3412,7 @@ fn render_flatten_deserialize(
       render_flatten_key_wrapper(output, i, key_type, key_spec)?;
     }
   }
-  render_flatten_keys(output, fields, &keys)?;
+  render_flatten_keys(output, fields, &keys, ignore_unknown)?;
   writeln!(output, "        struct __CddlVisitor;")?;
   writeln!(
     output,
@@ -3264,7 +3421,7 @@ fn render_flatten_deserialize(
   writeln!(output, "            type Value = {};", name)?;
   writeln!(output, "            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {{ f.write_str(\"a map\") }}")?;
   writeln!(output, "            fn visit_map<__CddlMapAccess: serde::de::MapAccess<'de>>(self, mut map: __CddlMapAccess) -> Result<Self::Value, __CddlMapAccess::Error> {{")?;
-  render_flatten_visit_body(output, name, fields, &keys)?;
+  render_flatten_visit_body(output, name, fields, &keys, ignore_unknown)?;
   writeln!(output, "            }}\n        }}")?;
   writeln!(
     output,
@@ -3400,23 +3557,32 @@ fn render_flatten_keys(
   output: &mut String,
   fields: &[RustField],
   keys: &[Option<(String, Option<String>)>],
+  ignore_unknown: bool,
 ) -> Result<(), CodegenError> {
-  let named = fields.iter().any(|f| !f.flatten && f.integer_key.is_none());
+  let named = fields
+    .iter()
+    .any(|f| (!f.flatten && f.integer_key.is_none()) || f.flatten_group);
   if named {
     writeln!(
       output,
       "        #[derive(serde::Deserialize)]\n        enum __CddlField {{"
     )?;
-    for (i, field) in fields
-      .iter()
-      .enumerate()
-      .filter(|(_, f)| !f.flatten && f.integer_key.is_none())
-    {
-      writeln!(
-        output,
-        "            #[serde(rename = {:?})] F{},",
-        field.original_name, i
-      )?;
+    for (i, field) in fields.iter().enumerate() {
+      if field.flatten_group {
+        for (j, key) in field.group_keys.iter().enumerate() {
+          writeln!(
+            output,
+            "            #[serde(rename = {:?})] G{}_{},",
+            key, i, j
+          )?;
+        }
+      } else if !field.flatten && field.integer_key.is_none() {
+        writeln!(
+          output,
+          "            #[serde(rename = {:?})] F{},",
+          field.original_name, i
+        )?;
+      }
     }
     writeln!(output, "        }}")?;
   }
@@ -3442,6 +3608,9 @@ fn render_flatten_keys(
       writeln!(output, "            Entries{}({}),", i, key_type)?;
     }
   }
+  if ignore_unknown {
+    writeln!(output, "            Ignored(serde::de::IgnoredAny),")?;
+  }
   writeln!(output, "        }}")?;
   Ok(())
 }
@@ -3451,6 +3620,7 @@ fn render_flatten_visit_body(
   name: &str,
   fields: &[RustField],
   keys: &[Option<(String, Option<String>)>],
+  ignore_unknown: bool,
 ) -> Result<(), CodegenError> {
   render_flatten_accumulators(output, fields)?;
   writeln!(
@@ -3459,6 +3629,12 @@ fn render_flatten_visit_body(
   )?;
   for (i, field) in fields.iter().enumerate() {
     render_flatten_match_arm(output, i, field, keys.get(i).and_then(|k| k.as_ref()))?;
+  }
+  if ignore_unknown {
+    writeln!(
+      output,
+      "                        __CddlKey::Ignored(_) => {{ map.next_value::<serde::de::IgnoredAny>()?; }}"
+    )?;
   }
   writeln!(output, "                    }}\n                }}")?;
   writeln!(output, "                Ok({} {{", name)?;
@@ -3474,7 +3650,13 @@ fn render_flatten_accumulators(
   fields: &[RustField],
 ) -> Result<(), CodegenError> {
   for (i, field) in fields.iter().enumerate() {
-    if field.flatten {
+    if field.flatten_group {
+      writeln!(
+        output,
+        "                let mut __f{}: Vec<(ciborium::Value, ciborium::Value)> = Vec::new();",
+        i
+      )?;
+    } else if field.flatten {
       // The accumulator uses the (possibly substituted) field type, so custom
       // map types such as BTreeMap keep working.
       writeln!(
@@ -3495,7 +3677,16 @@ fn render_flatten_match_arm(
   field: &RustField,
   key: Option<&(String, Option<String>)>,
 ) -> Result<(), CodegenError> {
-  if field.flatten {
+  if field.flatten_group {
+    // The group's entries are kept as CBOR values, tags included, and the
+    // choice is decoded from them once the map is read.
+    for (j, key) in field.group_keys.iter().enumerate() {
+      writeln!(
+        output,
+        "                        __CddlKey::Field(__CddlField::G{i}_{j}) => {{ __f{i}.push((ciborium::Value::Text({key:?}.into()), map.next_value::<ciborium::Value>()?)); }}"
+      )?;
+    }
+  } else if field.flatten {
     let key_expr = if key.is_some_and(|(_, spec)| spec.is_some()) {
       "k.0"
     } else {
@@ -3519,6 +3710,24 @@ fn render_flatten_field_init(
   i: usize,
   field: &RustField,
 ) -> Result<(), CodegenError> {
+  if field.flatten_group {
+    let mut value_field = field.clone();
+    value_field.is_optional = false;
+    let ty = wrap_field_type(&value_field, field.rust_type.clone());
+    let decode = format!(
+      "ciborium::Value::Map(__f{i}).deserialized::<{ty}>().map_err(serde::de::Error::custom)?"
+    );
+    if field.is_optional {
+      writeln!(
+        output,
+        "                    {}: if __f{i}.is_empty() {{ None }} else {{ Some({decode}) }},",
+        field.name
+      )?;
+    } else {
+      writeln!(output, "                    {}: {decode},", field.name)?;
+    }
+    return Ok(());
+  }
   match (field.flatten, field.is_optional) {
     (true, true) => {
       // A wildcard matches any number of entries, including none, so an
@@ -3675,6 +3884,7 @@ fn unique_enum_variants(variants: &[RustEnumVariant]) -> Vec<RustEnumVariant> {
   unique
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_enum(
   output: &mut String,
   name: &str,
@@ -3683,6 +3893,8 @@ fn render_enum(
   opts: &CodegenOptions,
   aliases: &BTreeMap<String, String>,
   group_choice: bool,
+  tag_mod: &str,
+  carrying: &BTreeSet<String>,
 ) -> Result<(), CodegenError> {
   let mut opts = opts.clone();
   opts.other_variant &= !group_choice;
@@ -3702,10 +3914,28 @@ fn render_enum(
     return render_mixed_enum(output, name, variants, doc, opts, aliases);
   }
 
+  let specs: Vec<Option<String>> = variants
+    .iter()
+    .map(|v| v.encoding.as_ref().map(|e| e.spec(tag_mod)))
+    .collect();
+  let other = opts.other_variant && !variants.iter().any(|v| v.name == "Other");
+  // serde's untagged derive buffers the value in a representation that can't
+  // hold a CBOR tag, so enums that can contain one decode by hand.
+  let tag_aware = carrying.contains(name);
+
   render_doc(output, doc, "")?;
+  if specs.iter().any(Option::is_some) {
+    writeln!(output, "#[serde_with::serde_as]")?;
+  }
+  let deserialize = if tag_aware {
+    ""
+  } else {
+    " serde::Deserialize,"
+  };
   writeln!(
     output,
-    "#[derive(Clone, Debug, serde::Deserialize, serde::Serialize{})]",
+    "#[derive(Clone, Debug,{} serde::Serialize{})]",
+    deserialize,
     enum_key_derives(variants, aliases)
   )?;
   writeln!(output, "#[serde(untagged)]")?;
@@ -3713,30 +3943,147 @@ fn render_enum(
     writeln!(output, "#[non_exhaustive]")?;
   }
   writeln!(output, "pub enum {} {{", name)?;
-  render_untagged_variants(output, variants)?;
-  if opts.other_variant && !variants.iter().any(|v| v.name == "Other") {
+  render_untagged_variants(output, variants, &specs, "    ", true)?;
+  if other {
     render_other_variant_doc(output)?;
     writeln!(output, "    Other(String),")?;
   }
   writeln!(output, "}}")?;
+  if tag_aware {
+    render_tag_aware_enum_deserialize(output, name, variants, &specs, other)?;
+  }
   Ok(())
 }
 
 fn render_untagged_variants(
   output: &mut String,
   variants: &[RustEnumVariant],
+  specs: &[Option<String>],
+  indent: &str,
+  docs: bool,
 ) -> Result<(), CodegenError> {
-  for variant in variants {
-    render_doc(output, &variant.doc, "    ")?;
-    if let Some(rename) = &variant.rename {
-      writeln!(output, "    #[serde(rename = \"{}\")]", rename)?;
+  for (variant, spec) in variants.iter().zip(specs) {
+    if docs {
+      render_doc(output, &variant.doc, indent)?;
     }
-    if let Some(inner) = &variant.inner_type {
-      writeln!(output, "    {}({}),", variant.name, inner)?;
-    } else {
-      writeln!(output, "    {},", variant.name)?;
+    if let Some(rename) = &variant.rename {
+      writeln!(output, "{indent}#[serde(rename = \"{}\")]", rename)?;
+    }
+    match (&variant.inner_type, spec) {
+      (Some(inner), Some(spec)) => writeln!(
+        output,
+        "{indent}{}(#[serde_as(as = \"{}\")] {}),",
+        variant.name, spec, inner
+      )?,
+      (Some(inner), None) => writeln!(output, "{indent}{}({}),", variant.name, inner)?,
+      (None, _) => writeln!(output, "{indent}{},", variant.name)?,
     }
   }
+  Ok(())
+}
+
+/// `Deserialize` for an untagged enum that can contain a CBOR tag. Human-
+/// readable formats keep serde's untagged handling. Other formats are read into
+/// `ciborium::Value`, which keeps tags, and each variant is tried in order.
+fn render_tag_aware_enum_deserialize(
+  output: &mut String,
+  name: &str,
+  variants: &[RustEnumVariant],
+  specs: &[Option<String>],
+  other: bool,
+) -> Result<(), CodegenError> {
+  let serde_as = if specs.iter().any(Option::is_some) {
+    "#[serde_with::serde_as] "
+  } else {
+    ""
+  };
+  writeln!(output, "impl<'de> serde::Deserialize<'de> for {name} {{")?;
+  writeln!(
+    output,
+    "    fn deserialize<__CddlD: serde::Deserializer<'de>>(d: __CddlD) -> Result<Self, __CddlD::Error> {{"
+  )?;
+  writeln!(
+    output,
+    "        {serde_as}#[derive(serde::Deserialize)] #[serde(untagged)] enum __CddlUntagged {{"
+  )?;
+  render_untagged_variants(output, variants, specs, "            ", false)?;
+  if other {
+    writeln!(output, "            Other(String),")?;
+  }
+  writeln!(output, "        }}")?;
+  writeln!(output, "        if d.is_human_readable() {{")?;
+  writeln!(
+    output,
+    "            return Ok(match <__CddlUntagged as serde::Deserialize>::deserialize(d)? {{"
+  )?;
+  for variant in variants {
+    let n = &variant.name;
+    if variant.inner_type.is_some() {
+      writeln!(
+        output,
+        "                __CddlUntagged::{n}(v) => Self::{n}(v),"
+      )?;
+    } else {
+      writeln!(output, "                __CddlUntagged::{n} => Self::{n},")?;
+    }
+  }
+  if other {
+    writeln!(
+      output,
+      "                __CddlUntagged::Other(v) => Self::Other(v),"
+    )?;
+  }
+  writeln!(
+    output,
+    "            }});
+        }}"
+  )?;
+  writeln!(
+    output,
+    "        let value = <ciborium::Value as serde::Deserialize>::deserialize(d)?;"
+  )?;
+  for (i, (variant, spec)) in variants.iter().zip(specs).enumerate() {
+    let n = &variant.name;
+    let Some(inner) = &variant.inner_type else {
+      writeln!(
+        output,
+        "        if value.is_null() {{ return Ok(Self::{n}); }}"
+      )?;
+      continue;
+    };
+    let attr = spec
+      .as_ref()
+      .map(|spec| format!("#[serde_as(as = \"{spec}\")] "))
+      .unwrap_or_default();
+    let wrapper_serde_as = if spec.is_some() {
+      "#[serde_with::serde_as] "
+    } else {
+      ""
+    };
+    writeln!(
+      output,
+      "        {wrapper_serde_as}#[derive(serde::Deserialize)] #[serde(transparent)] struct __CddlVariant{i}({attr}{inner});"
+    )?;
+    writeln!(
+      output,
+      "        if let Ok(v) = value.deserialized::<__CddlVariant{i}>() {{ return Ok(Self::{n}(v.0)); }}"
+    )?;
+  }
+  if other {
+    writeln!(
+      output,
+      "        if let Ok(v) = value.deserialized::<String>() {{ return Ok(Self::Other(v)); }}"
+    )?;
+  }
+  writeln!(
+    output,
+    "        Err(serde::de::Error::custom(\"data did not match any variant of untagged enum {name}\"))"
+  )?;
+  writeln!(
+    output,
+    "    }}
+}}"
+  )?;
   Ok(())
 }
 
@@ -3787,6 +4134,7 @@ fn render_mixed_enum(
   let mut variants = variants.to_vec();
   if opts.other_variant && !variants.iter().any(|v| v.name == "Other") {
     variants.push(RustEnumVariant {
+      encoding: None,
       name: "Other".into(),
       inner_type: Some("String".into()),
       doc: Vec::new(),
@@ -4218,6 +4566,7 @@ mod tests {
   #[test]
   fn deduplication_merges_docs_and_preserves_distinct_payloads() {
     let first = RustEnumVariant {
+      encoding: None,
       name: "Value".into(),
       inner_type: Some("String".into()),
       doc: vec!["First alternative".into()],
