@@ -398,3 +398,20 @@ fn merged_choices_keep_every_choice_doc() {
   assert!(generated.contains("Doc for a."), "{generated}");
   assert!(generated.contains("Doc for b."), "{generated}");
 }
+
+#[test]
+fn empty_comment_lines_separate_doc_paragraphs() {
+  let generated = generate_rust_code(
+    "; First paragraph.\n;\n; Second paragraph.\n;\na = {\n  ; Field first.\n  ;\n  ; Field second.\n  ? \"x\": tstr,\n}\n",
+  )
+  .unwrap();
+
+  assert!(
+    generated.contains("/// First paragraph.\n///\n/// Second paragraph.\n#"),
+    "{generated}"
+  );
+  assert!(
+    generated.contains("/// Field first.\n    ///\n    /// Field second.\n"),
+    "{generated}"
+  );
+}

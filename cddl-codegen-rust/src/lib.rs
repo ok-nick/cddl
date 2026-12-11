@@ -425,12 +425,28 @@ pub struct RustEnumVariant {
 /// Clean a slice of raw comment texts (each the substring following `;`) into
 /// trimmed documentation lines, dropping bare newline markers.
 fn clean_comment_lines(raw: &[&str]) -> Vec<String> {
-  raw
-    .iter()
-    .filter(|c| **c != "\n")
-    .map(|c| c.trim().to_string())
-    .filter(|c| !c.is_empty())
-    .collect()
+  normalize_doc(
+    raw
+      .iter()
+      .filter(|c| **c != "\n")
+      .map(|c| c.trim().to_string()),
+  )
+}
+
+/// Keep an empty comment line (`;`) between two paragraphs as one empty doc
+/// line, so the paragraphs stay separate when rendered. Leading and trailing
+/// empty lines are dropped.
+fn normalize_doc(lines: impl IntoIterator<Item = String>) -> Vec<String> {
+  let mut doc: Vec<String> = Vec::new();
+  for line in lines {
+    if !line.is_empty() || doc.last().is_some_and(|last| !last.is_empty()) {
+      doc.push(line);
+    }
+  }
+  while doc.last().is_some_and(String::is_empty) {
+    doc.pop();
+  }
+  doc
 }
 
 /// Doc comment lines attached directly to a rule in the AST (the contiguous
@@ -545,7 +561,7 @@ impl CommentMap {
       docs.push(c.clone());
     }
 
-    docs
+    normalize_doc(docs)
   }
 }
 
