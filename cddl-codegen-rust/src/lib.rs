@@ -299,7 +299,7 @@ fn apply_alias_encodings(
     }
   }
   let helper_names: BTreeSet<_> = root
-    .map(|root| included_group_helpers(defs, root))
+    .map(|root| included_group_helpers(defs, root, &rule_names(cddl)))
     .unwrap_or_default()
     .iter()
     .filter_map(|def| match def {
@@ -857,7 +857,7 @@ pub fn generate_rust_code_for_rule_from_ast(
   let rust_rule_name = to_pascal_case(rule_name);
   apply_alias_encodings(cddl, &mut type_defs, opts, Some(&rust_rule_name))?;
   let mut key_aliases = known_type_aliases(&type_defs);
-  let mut group_helpers = included_group_helpers(&type_defs, &rust_rule_name);
+  let mut group_helpers = included_group_helpers(&type_defs, &rust_rule_name, &rule_names(cddl));
   let mut matching = find_type_def(type_defs, &rust_rule_name, rule_name)?;
   let mut output = String::new();
   let emit_name = output_name.unwrap_or(&rust_rule_name);
@@ -983,6 +983,70 @@ fn matching_name(def: &RustTypeDef) -> &str {
   }
 }
 
+/// Render a single-type invocation's helper types (group choices, inline
+/// maps) in a module scoped to that type.
+fn render_group_helper_mod(
+  output: &mut String,
+  group_mod: &str,
+  group_helpers: &[RustTypeDef],
+  tag_mod: &str,
+  opts: &CodegenOptions,
+  key_aliases: &BTreeMap<String, String>,
+  carrying: &BTreeSet<String>,
+) -> Result<(), CodegenError> {
+  if group_helpers.is_empty() {
+    return Ok(());
+  }
+  writeln!(
+    output,
+    "#[doc(hidden)] #[allow(non_snake_case)] pub mod {group_mod} {{"
+  )?;
+  writeln!(output, "    #[allow(unused_imports)] use super::*;")?;
+  let tag_mod = format!("super::{}", tag_mod);
+  for helper in group_helpers {
+    match helper {
+      RustTypeDef::Struct {
+        name,
+        fields,
+        doc,
+        deny_unknown_fields,
+      } => {
+        render_struct(
+          output,
+          name,
+          fields,
+          doc,
+          &tag_mod,
+          opts,
+          *deny_unknown_fields,
+          carrying,
+        )?;
+      }
+      RustTypeDef::Enum {
+        name,
+        variants,
+        doc,
+        group_choice,
+      } => {
+        render_enum(
+          output,
+          name,
+          variants,
+          doc,
+          opts,
+          key_aliases,
+          *group_choice,
+          &tag_mod,
+          carrying,
+        )?;
+      }
+      RustTypeDef::TypeAlias { .. } => {}
+    }
+  }
+  writeln!(output, "}}")?;
+  Ok(())
+}
+
 fn render_single_type(
   output: &mut String,
   matching: &RustTypeDef,
@@ -1029,56 +1093,15 @@ fn render_single_type(
         *deny_unknown_fields,
         &carrying,
       )?;
-      if !group_helpers.is_empty() {
-        writeln!(
-          output,
-          "#[doc(hidden)] #[allow(non_snake_case)] pub mod {group_mod} {{"
-        )?;
-        writeln!(output, "    #[allow(unused_imports)] use super::*;")?;
-      }
-      for helper in group_helpers {
-        match helper {
-          RustTypeDef::Struct {
-            name,
-            fields,
-            doc,
-            deny_unknown_fields,
-          } => {
-            render_struct(
-              output,
-              name,
-              fields,
-              doc,
-              &format!("super::{}", tag_mod),
-              opts,
-              *deny_unknown_fields,
-              &carrying,
-            )?;
-          }
-          RustTypeDef::Enum {
-            name,
-            variants,
-            doc,
-            group_choice,
-          } => {
-            render_enum(
-              output,
-              name,
-              variants,
-              doc,
-              opts,
-              key_aliases,
-              *group_choice,
-              &format!("super::{}", tag_mod),
-              &carrying,
-            )?;
-          }
-          RustTypeDef::TypeAlias { .. } => {}
-        }
-      }
-      if !group_helpers.is_empty() {
-        writeln!(output, "}}")?;
-      }
+      render_group_helper_mod(
+        output,
+        &group_mod,
+        group_helpers,
+        &tag_mod,
+        opts,
+        key_aliases,
+        &carrying,
+      )?;
     }
     RustTypeDef::TypeAlias { target, doc, .. } => {
       render_type_alias(output, emit_name, target, doc)?;
@@ -1095,7 +1118,8 @@ fn render_single_type(
         to_snake_case(emit_name)
       };
       let tag_mod = format!("{}_{}", TAG_HELPER_MOD, suffix);
-      let scoped_defs = [matching.clone()];
+      let mut scoped_defs = group_helpers.to_vec();
+      scoped_defs.push(matching.clone());
       render_tag_helpers(
         output,
         &tag_mod,
@@ -1116,6 +1140,15 @@ fn render_single_type(
         key_aliases,
         *group_choice,
         &tag_mod,
+        &carrying,
+      )?;
+      render_group_helper_mod(
+        output,
+        &group_mod,
+        group_helpers,
+        &tag_mod,
+        opts,
+        key_aliases,
         &carrying,
       )?;
     }
@@ -1270,6 +1303,7 @@ fn collect_type_defs(
               comments,
               doc,
               opts,
+              &mut groups,
             )?);
           }
         } else {
@@ -1309,17 +1343,25 @@ fn rule_is_substituted(rule: &Rule<'_>, substitutions: &BTreeMap<String, String>
 
 /// Merge the type choices of several socket/plug type rule alternates into a
 /// single enum definition.
-fn merge_type_rules_to_enum(
+fn merge_type_rules_to_enum<'b>(
   name: &str,
-  rules: &[&TypeRule<'_>],
+  rules: &[&TypeRule<'b>],
   comments: &CommentMap,
   doc: Vec<String>,
   opts: &CodegenOptions,
+  groups: &mut GroupLowerer<'_, 'b>,
 ) -> Result<RustTypeDef, CodegenError> {
   let mut variants = Vec::new();
   for rule in rules {
     for tc in &rule.value.type_choices {
-      variants.push(type_choice_to_variant(tc, comments, opts)?);
+      variants.push(type_choice_to_variant(
+        tc,
+        name,
+        rule.name.ident,
+        comments,
+        opts,
+        groups,
+      )?);
     }
   }
   Ok(RustTypeDef::Enum {
@@ -1467,7 +1509,15 @@ fn type_rule_to_rust_def<'b>(
   let ty = &rule.value;
 
   if ty.type_choices.len() > 1 {
-    return Ok(Some(type_choices_to_enum(&name, ty, comments, doc, opts)?));
+    return Ok(Some(type_choices_to_enum(
+      &name,
+      rule.name.ident,
+      ty,
+      comments,
+      doc,
+      opts,
+      groups,
+    )?));
   }
 
   if let Some(tc) = ty.type_choices.first() {
@@ -1496,7 +1546,15 @@ fn type_rule_to_rust_def<'b>(
       }
       Type2::ParenthesizedType { pt, .. } => {
         if pt.type_choices.len() > 1 {
-          return Ok(Some(type_choices_to_enum(&name, pt, comments, doc, opts)?));
+          return Ok(Some(type_choices_to_enum(
+            &name,
+            rule.name.ident,
+            pt,
+            comments,
+            doc,
+            opts,
+            groups,
+          )?));
         }
         let target = type_to_rust_string(pt, opts)?;
         Ok(Some(RustTypeDef::TypeAlias { name, target, doc }))
@@ -1533,16 +1591,18 @@ fn type_rule_to_rust_def<'b>(
   }
 }
 
-fn type_choices_to_enum(
+fn type_choices_to_enum<'b>(
   name: &str,
-  ty: &Type<'_>,
+  source_rule: &str,
+  ty: &Type<'b>,
   comments: &CommentMap,
   doc: Vec<String>,
   opts: &CodegenOptions,
+  groups: &mut GroupLowerer<'_, 'b>,
 ) -> Result<RustTypeDef, CodegenError> {
   let mut variants = Vec::new();
   for tc in &ty.type_choices {
-    let variant = type_choice_to_variant(tc, comments, opts)?;
+    let variant = type_choice_to_variant(tc, name, source_rule, comments, opts, groups)?;
     variants.push(variant);
   }
   Ok(RustTypeDef::Enum {
@@ -1553,10 +1613,13 @@ fn type_choices_to_enum(
   })
 }
 
-fn type_choice_to_variant(
-  tc: &TypeChoice<'_>,
+fn type_choice_to_variant<'b>(
+  tc: &TypeChoice<'b>,
+  parent: &str,
+  source_rule: &str,
   comments: &CommentMap,
   opts: &CodegenOptions,
+  groups: &mut GroupLowerer<'_, 'b>,
 ) -> Result<RustEnumVariant, CodegenError> {
   let type1 = &tc.type1;
   let doc = comments.docs_for(type1.span.2);
@@ -1613,7 +1676,9 @@ fn type_choice_to_variant(
       rename: None,
     }),
     Type2::Map { group, .. } => {
-      let fields = group_to_fields(group, comments, opts)?;
+      // An inline map alternative gets a helper struct as its payload, named
+      // after the enum and the map's keys.
+      let fields = groups.fields(group, parent, source_rule)?;
       let variant_name = if fields.is_empty() {
         "Empty".to_string()
       } else {
@@ -1629,10 +1694,17 @@ fn type_choice_to_variant(
           .collect::<Vec<_>>()
           .join("")
       };
+      let helper = groups.unique_helper_name(&format!("{parent}{variant_name}"));
+      groups.helpers.push(RustTypeDef::Struct {
+        name: helper.clone(),
+        fields,
+        doc: Vec::new(),
+        deny_unknown_fields: false,
+      });
       Ok(RustEnumVariant {
         encoding: None,
         name: variant_name,
-        inner_type: None,
+        inner_type: Some(helper),
         doc,
         rename: None,
       })
@@ -1677,7 +1749,24 @@ struct GroupLowerer<'a, 'b> {
   visiting: Vec<String>,
 }
 
-fn included_group_helpers(defs: &[RustTypeDef], root: &str) -> Vec<RustTypeDef> {
+/// The Rust names of the rules in a document. Generated helper types never
+/// share a rule's name.
+fn rule_names(cddl: &CDDL<'_>) -> BTreeSet<String> {
+  cddl
+    .rules
+    .iter()
+    .map(|rule| match rule {
+      Rule::Type { rule, .. } => to_pascal_case(rule.name.ident),
+      Rule::Group { rule, .. } => to_pascal_case(rule.name.ident),
+    })
+    .collect()
+}
+
+fn included_group_helpers(
+  defs: &[RustTypeDef],
+  root: &str,
+  rules: &BTreeSet<String>,
+) -> Vec<RustTypeDef> {
   let mut names = std::collections::BTreeSet::new();
   names.insert(root.to_string());
   loop {
@@ -1699,6 +1788,16 @@ fn included_group_helpers(defs: &[RustTypeDef], root: &str) -> Vec<RustTypeDef> 
           ..
         } if names.contains(name) => {
           names.extend(variants.iter().filter_map(|v| v.inner_type.clone()));
+        }
+        // Other choices only bring in generated helpers (inline maps), not
+        // other rules' types.
+        RustTypeDef::Enum { name, variants, .. } if names.contains(name) => {
+          names.extend(
+            variants
+              .iter()
+              .filter_map(|v| v.inner_type.clone())
+              .filter(|ty| !rules.contains(ty)),
+          );
         }
         _ => {}
       }
@@ -1742,6 +1841,20 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
       names,
       visiting: Vec::new(),
     }
+  }
+
+  /// `base`, or `base` with the first numeric suffix that is still free.
+  fn unique_helper_name(&mut self, base: &str) -> String {
+    if self.names.insert(base.to_string()) {
+      return base.to_string();
+    }
+    for index in 2.. {
+      let name = format!("{}{}", base, index);
+      if self.names.insert(name.clone()) {
+        return name;
+      }
+    }
+    unreachable!()
   }
 
   fn helper_name(&mut self, parent: &str) -> String {
@@ -4591,7 +4704,8 @@ mod tests {
         _ => None,
       })
       .unwrap();
-    let helpers = included_group_helpers(&defs, root);
+    let rules = rule_names(&cddl);
+    let helpers = included_group_helpers(&defs, root, &rules);
     for payload in variants
       .iter()
       .filter_map(|variant| variant.inner_type.as_ref())
@@ -4600,7 +4714,7 @@ mod tests {
         .iter()
         .any(|def| matches!(def, RustTypeDef::Struct {name, ..} if name == payload)));
     }
-    assert!(included_group_helpers(&defs, "Outer").is_empty());
+    assert!(included_group_helpers(&defs, "Outer", &rules).is_empty());
   }
 
   #[test]

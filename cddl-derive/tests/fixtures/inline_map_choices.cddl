@@ -1,0 +1,5 @@
+; Inline maps as type choice alternatives.
+
+t = tstr / { "value": tstr }
+
+pair = { "a": int } / { "b": tstr }
