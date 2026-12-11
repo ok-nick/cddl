@@ -306,19 +306,23 @@ fn group_substitutions_skip_expansion_and_preserve_optional_references() {
 }
 
 #[test]
-fn group_choices_do_not_silently_bypass_typed_key_dispatch() {
-  for field in ["? 1 => int", "* tstr => int"] {
-    for source in [
-      format!("item = {{ {field}, (a: tstr // b: tstr) }}"),
-      format!("item = {{ ({field} // b: tstr) }}"),
-    ] {
-      let error = generate_rust_code(&source).unwrap_err();
-      assert!(
-        error.to_string().contains("group choices combined"),
-        "{error}"
-      );
-    }
+fn group_choices_route_integer_keys_and_reject_wildcard_alternatives() {
+  // Integer keys inside or next to a group choice, and wildcards next to it,
+  // are read by the generated map visitor.
+  for source in [
+    "item = { ? 1 => int, (a: tstr // b: tstr) }",
+    "item = { (? 1 => int // b: tstr) }",
+    "item = { * tstr => int, (a: tstr // b: tstr) }",
+  ] {
+    let generated = generate_rust_code(source).unwrap();
+    assert!(generated.contains("fn visit_map"), "{source}: {generated}");
   }
+  // A wildcard inside an alternative would claim the other alternatives' keys.
+  let error = generate_rust_code("item = { (* tstr => int // b: tstr) }").unwrap_err();
+  assert!(
+    error.to_string().contains("group choices combined"),
+    "{error}"
+  );
 }
 
 #[test]

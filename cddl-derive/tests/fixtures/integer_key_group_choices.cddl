@@ -1,0 +1,16 @@
+; A group choice whose alternatives use integer literal keys, next to other
+; integer and text keys. RFC 9052 COSE headers use this for IV / Partial IV.
+
+headers = {
+  ? 1 => int,
+  ? "label": tstr,
+  ? (5 => bstr // 6 => bstr),
+}
+
+; The same group choice next to a wildcard, as in COSE `header_map`. The
+; group's keys are claimed before the wildcard.
+open-headers = {
+  ? 1 => int,
+  ? (5 => bstr // 6 => bstr),
+  * tstr => any,
+}

@@ -152,6 +152,8 @@ pub struct RustField {
   pub flatten_object: bool,
   /// Named keys claimed by this choice, including nested choices.
   pub group_keys: Vec<String>,
+  /// Integer literal keys claimed by this choice, including nested choices.
+  pub group_integer_keys: Vec<i128>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1877,7 +1879,7 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
   ) -> Result<Vec<RustField>, CodegenError> {
     let name = self.helper_name(parent);
     let mut variants = Vec::new();
-    let mut group_keys = BTreeSet::new();
+    let mut group_keys = GroupKeys::default();
     for (index, choice) in group.group_choices.iter().enumerate() {
       let mut variant_name = match choice.group_entries.as_slice() {
         [(GroupEntry::TypeGroupname { ge, .. }, _)] => to_pascal_case(ge.name.ident),
@@ -1897,14 +1899,16 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
       deduplicate_field_names(&mut fields);
       if fields
         .iter()
-        .any(|field| field.flatten || field.flatten_object || field.integer_key.is_some())
+        .any(|field| field.flatten || field.flatten_object)
       {
         return Err(CodegenError::ConfigurationError(
-          "group choices combined with typed map entries, substituted groups or integer literal keys are not supported"
+          "group choices combined with typed map entries or substituted groups are not supported"
             .into(),
         ));
       }
-      group_keys.extend(group_field_keys(&fields));
+      let (named, integer) = group_field_keys(&fields);
+      group_keys.0.extend(named);
+      group_keys.1.extend(integer);
       // Optional fields must not let the first untagged branch swallow keys
       // belonging to another branch.
       self.helpers.push(RustTypeDef::Struct {
@@ -1931,20 +1935,25 @@ impl<'a, 'b> GroupLowerer<'a, 'b> {
   }
 }
 
-fn group_field_keys(fields: &[RustField]) -> BTreeSet<String> {
-  fields
-    .iter()
-    .flat_map(|field| {
-      if field.flatten_group {
-        field.group_keys.clone()
-      } else {
-        vec![field.original_name.clone()]
-      }
-    })
-    .collect()
+/// The keys a group's fields claim: named keys, and integer literal keys.
+type GroupKeys = (BTreeSet<String>, BTreeSet<i128>);
+
+fn group_field_keys(fields: &[RustField]) -> GroupKeys {
+  let mut keys = GroupKeys::default();
+  for field in fields {
+    if field.flatten_group {
+      keys.0.extend(field.group_keys.iter().cloned());
+      keys.1.extend(field.group_integer_keys.iter().copied());
+    } else if let Some(key) = field.integer_key {
+      keys.1.insert(key);
+    } else {
+      keys.0.insert(field.original_name.clone());
+    }
+  }
+  keys
 }
 
-fn routed_group_field(name: String, group_keys: BTreeSet<String>, is_optional: bool) -> RustField {
+fn routed_group_field(name: String, group_keys: GroupKeys, is_optional: bool) -> RustField {
   let field_name = to_snake_case(&name);
   RustField {
     name: field_name.clone(),
@@ -1960,7 +1969,8 @@ fn routed_group_field(name: String, group_keys: BTreeSet<String>, is_optional: b
     flatten: false,
     flatten_group: true,
     flatten_object: false,
-    group_keys: group_keys.into_iter().collect(),
+    group_keys: group_keys.0.into_iter().collect(),
+    group_integer_keys: group_keys.1.into_iter().collect(),
   }
 }
 
@@ -2076,6 +2086,7 @@ fn group_entry_to_fields(
         flatten_group: false,
         flatten_object: false,
         group_keys: Vec::new(),
+        group_integer_keys: Vec::new(),
       }]))
     }
     GroupEntry::InlineGroup { group, occur, .. } => {
@@ -2141,6 +2152,7 @@ fn value_member_key_to_field(
         flatten_group: false,
         flatten_object: false,
         group_keys: Vec::new(),
+        group_integer_keys: Vec::new(),
       }));
     }
     None => {
@@ -2160,6 +2172,7 @@ fn value_member_key_to_field(
         flatten_group: false,
         flatten_object: false,
         group_keys: Vec::new(),
+        group_integer_keys: Vec::new(),
       }));
     }
     _ => return Ok(None),
@@ -2209,6 +2222,7 @@ fn value_member_key_to_field(
     flatten_group: false,
     flatten_object: false,
     group_keys: Vec::new(),
+    group_integer_keys: Vec::new(),
   }))
 }
 
@@ -3145,8 +3159,9 @@ fn split_generic_args(args: &str) -> Vec<String> {
 fn ensure_disjoint_group_keys(fields: &[RustField]) -> Result<(), CodegenError> {
   let mut routed = BTreeSet::new();
   for field in fields.iter().filter(|field| field.flatten_group) {
-    for key in &field.group_keys {
-      if !routed.insert(key) {
+    let integer = field.group_integer_keys.iter().map(|k| k.to_string());
+    for key in field.group_keys.iter().cloned().chain(integer) {
+      if !routed.insert(key.clone()) {
         return Err(CodegenError::ConfigurationError(format!(
           "overlapping flattened group keys ('{key}') require backtracking and are not supported"
         )));
@@ -3158,15 +3173,12 @@ fn ensure_disjoint_group_keys(fields: &[RustField]) -> Result<(), CodegenError> 
 
 fn validate_group_layout(fields: &[RustField]) -> Result<(), CodegenError> {
   ensure_disjoint_group_keys(fields)?;
-  if fields
-    .iter()
-    .any(|field| field.flatten_group || field.flatten_object)
-    && fields
-      .iter()
-      .any(|field| field.flatten || field.integer_key.is_some())
-  {
+  let objects = fields.iter().any(|field| field.flatten_object);
+  let wildcards = fields.iter().any(|field| field.flatten);
+  let integers = fields.iter().any(|field| field.integer_key.is_some());
+  if objects && (wildcards || integers) {
     return Err(CodegenError::ConfigurationError(
-      "flattened groups and group choices combined with typed map entries or integer literal keys are not supported"
+      "substituted groups combined with typed map entries or integer literal keys are not supported"
         .into(),
     ));
   }
@@ -3210,9 +3222,17 @@ fn render_struct(
   // visitor. Group-choice fields use serde's flattened enum handling instead.
   // A group choice that can contain a CBOR tag is collected by the same
   // visitor and decoded from `ciborium::Value`, since flatten would drop tags.
-  let tagged_groups = fields
+  // Integer keys and wildcard entries can't sit next to serde's flatten
+  // either, so those structs also collect group entries in the visitor, which
+  // claims the group's keys before trying the wildcards.
+  let integer_keys = fields
     .iter()
-    .any(|f| f.flatten_group && references(&f.rust_type, carrying));
+    .any(|f| f.integer_key.is_some() || f.flatten || !f.group_integer_keys.is_empty());
+  let tagged_groups = fields.iter().any(|f| f.flatten_group)
+    && (integer_keys
+      || fields
+        .iter()
+        .any(|f| f.flatten_group && references(&f.rust_type, carrying)));
   let custom_de = tagged_groups || fields.iter().any(|f| f.flatten || f.integer_key.is_some());
   let derives = if custom_de {
     "Clone, Debug, serde::Serialize"
@@ -3395,11 +3415,14 @@ fn render_flatten_deserialize(
   )?;
   for (i, (field, spec)) in fields.iter().zip(specs).enumerate() {
     if field.flatten_group {
+      for (j, key) in field.group_integer_keys.iter().enumerate() {
+        render_literal_key_wrapper(output, &format!("{i}_{j}"), *key)?;
+      }
       continue;
     }
     render_flatten_value_wrapper(output, i, field, spec.clone(), tag_mod)?;
     if let Some(key) = field.integer_key {
-      render_literal_key_wrapper(output, i, key)?;
+      render_literal_key_wrapper(output, &i.to_string(), key)?;
     }
   }
   let keys: Vec<Option<(String, Option<String>)>> = fields
@@ -3432,7 +3455,7 @@ fn render_flatten_deserialize(
 
 fn render_literal_key_wrapper(
   output: &mut String,
-  index: usize,
+  index: &str,
   key: i128,
 ) -> Result<(), CodegenError> {
   let wire_type = if key < 0 { "i64" } else { "u64" };
@@ -3559,9 +3582,13 @@ fn render_flatten_keys(
   keys: &[Option<(String, Option<String>)>],
   ignore_unknown: bool,
 ) -> Result<(), CodegenError> {
-  let named = fields
-    .iter()
-    .any(|f| (!f.flatten && f.integer_key.is_none()) || f.flatten_group);
+  let named = fields.iter().any(|f| {
+    if f.flatten_group {
+      !f.group_keys.is_empty()
+    } else {
+      !f.flatten && f.integer_key.is_none()
+    }
+  });
   if named {
     writeln!(
       output,
@@ -3593,6 +3620,12 @@ fn render_flatten_keys(
   for (i, field) in fields.iter().enumerate() {
     if field.integer_key.is_some() {
       writeln!(output, "            Literal{}(__CddlLiteralKey{}),", i, i)?;
+    }
+    for j in 0..field.group_integer_keys.len() {
+      writeln!(
+        output,
+        "            GroupLiteral{i}_{j}(__CddlLiteralKey{i}_{j}),"
+      )?;
     }
   }
   if named {
@@ -3684,6 +3717,13 @@ fn render_flatten_match_arm(
       writeln!(
         output,
         "                        __CddlKey::Field(__CddlField::G{i}_{j}) => {{ __f{i}.push((ciborium::Value::Text({key:?}.into()), map.next_value::<ciborium::Value>()?)); }}"
+      )?;
+    }
+    for (j, key) in field.group_integer_keys.iter().enumerate() {
+      let key_type = if *key < 0 { "i64" } else { "u64" };
+      writeln!(
+        output,
+        "                        __CddlKey::GroupLiteral{i}_{j}(_) => {{ __f{i}.push((ciborium::Value::Integer(({key}{key_type}).into()), map.next_value::<ciborium::Value>()?)); }}"
       )?;
     }
   } else if field.flatten {
