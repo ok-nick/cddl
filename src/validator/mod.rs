@@ -3003,21 +3003,27 @@ impl<E> ArraySeqCtx<'_, E> {
 /// Regex needs to be formatted in a certain way so it can be parsed. See
 /// <https://github.com/anweiss/cddl/issues/67>
 pub fn format_regex(input: &str) -> Option<String> {
-  let mut formatted_regex = String::from(input);
-  let mut unescape = Vec::new();
-  for (idx, c) in formatted_regex.char_indices() {
-    if c == '\\' {
-      if let Some(c) = formatted_regex.chars().nth(idx + 1) {
-        if !regex_syntax::is_meta_character(c) && c != 'd' {
-          unescape.push(format!("\\{}", c));
-        }
-      }
+  // Remove the backslash from escaped punctuation that isn't a regex
+  // metacharacter (`\:`, `\/`, `\=`, ...), which the `regex` crate rejects.
+  // Escaped letters and digits are character classes or assertions (`\w`,
+  // `\s`, `\b`, `\d`, `\p{..}`) and keep their backslash.
+  let mut formatted_regex = String::with_capacity(input.len());
+  let mut chars = input.chars();
+  while let Some(c) = chars.next() {
+    if c != '\\' {
+      formatted_regex.push(c);
+      continue;
     }
-  }
-
-  for replace in unescape.iter() {
-    formatted_regex =
-      formatted_regex.replace(replace, &replace.chars().nth(1).unwrap().to_string());
+    match chars.next() {
+      Some(next) if !regex_syntax::is_meta_character(next) && !next.is_ascii_alphanumeric() => {
+        formatted_regex.push(next)
+      }
+      Some(next) => {
+        formatted_regex.push('\\');
+        formatted_regex.push(next);
+      }
+      None => formatted_regex.push('\\'),
+    }
   }
 
   for find in ["?=", "?!", "?<=", "?<!"].iter() {
