@@ -426,6 +426,44 @@ fn pest_span_to_ast_span(span: &PestSpan, input: &str) -> ast::Span {
   (start, end, line)
 }
 
+/// End of the last code character in `input[start..end]`, excluding the
+/// comments and whitespace that follow it. A rule's match can extend over
+/// the comment lines after it, which usually document the next rule.
+#[cfg(feature = "ast-span")]
+fn code_end(input: &str, start: usize, end: usize) -> usize {
+  let mut code_end = start;
+  let mut offset = start;
+  for line in input[start..end].split_inclusive('\n') {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut line_code_end = None;
+    for (i, c) in line.char_indices() {
+      match quote {
+        Some(q) => {
+          if escaped {
+            escaped = false;
+          } else if c == '\\' {
+            escaped = true;
+          } else if c == q {
+            quote = None;
+          }
+        }
+        None if c == ';' => break,
+        None if c == '"' || c == '\'' => quote = Some(c),
+        None => {}
+      }
+      if !c.is_whitespace() {
+        line_code_end = Some(i + c.len_utf8());
+      }
+    }
+    if let Some(e) = line_code_end {
+      code_end = offset + e;
+    }
+    offset += line.len();
+  }
+  code_end
+}
+
 /// Convert Pest span to position
 fn pest_span_to_position(span: &PestSpan, input: &str) -> Position {
   let start = span.start();
@@ -1897,7 +1935,10 @@ fn convert_cddl<'a>(mut pairs: Pairs<'a, Rule>, input: &'a str) -> Result<ast::C
 /// Convert a Pest rule Pair to AST Rule
 fn convert_rule<'a>(pair: Pair<'a, Rule>, input: &'a str) -> Result<ast::Rule<'a>, Error> {
   #[cfg(feature = "ast-span")]
-  let span = pest_span_to_ast_span(&pair.as_span(), input);
+  let span = {
+    let (start, end, line) = pest_span_to_ast_span(&pair.as_span(), input);
+    (start, code_end(input, start, end), line)
+  };
 
   let mut inner = pair.into_inner();
   let first = inner.next().ok_or_else(|| Error::PARSER {

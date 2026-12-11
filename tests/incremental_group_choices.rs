@@ -148,7 +148,8 @@ fn duplicate_rule_errors_carry_the_offending_rule_position() {
     );
     assert_eq!(position.line, 3);
     assert_eq!(position.column, 3);
-    assert_eq!(position.range, (15, 24));
+    // The range ends with the rule's text (`a = tstr`), not the newline after it.
+    assert_eq!(position.range, (15, 23));
     assert_eq!(position.index, 15);
   } else {
     panic!("unexpected parser error for {:?}: {}", schema, error);

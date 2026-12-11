@@ -601,4 +601,18 @@ b = "quote \" backslash \\ newline \n tab \t"
     };
     assert_eq!(text(&reparsed, 1), text(&cddl, 1));
   }
+
+  #[test]
+  #[cfg(feature = "ast-span")]
+  fn rule_span_ends_with_the_rule_not_the_comments_after_it() {
+    let input = "a = 1 ; trailing\n\n; doc for b\nb = { x: \"semi;colon\" }\n; doc for c\nc = 2\n";
+    let cddl = cddl_from_pest_str(input).unwrap();
+    let text = |i: usize| {
+      let (start, end, _) = cddl.rules[i].span();
+      &input[start..end]
+    };
+    assert_eq!(text(0), "a = 1");
+    assert_eq!(text(1), "b = { x: \"semi;colon\" }");
+    assert_eq!(text(2), "c = 2");
+  }
 }
