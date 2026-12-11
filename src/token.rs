@@ -475,10 +475,34 @@ pub enum Numeric {
   FLOAT(f64),
 }
 
+/// Displays text as the contents of a CDDL text string literal, escaping
+/// the characters that can't appear unescaped, so the output parses back to
+/// the same text.
+pub(crate) struct EscapedText<'a>(pub &'a str);
+
+impl fmt::Display for EscapedText<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    for c in self.0.chars() {
+      match c {
+        '"' => f.write_str("\\\"")?,
+        '\\' => f.write_str("\\\\")?,
+        '\n' => f.write_str("\\n")?,
+        '\r' => f.write_str("\\r")?,
+        '\t' => f.write_str("\\t")?,
+        '\u{0008}' => f.write_str("\\b")?,
+        '\u{000C}' => f.write_str("\\f")?,
+        c if c.is_control() => write!(f, "\\u{:04x}", c as u32)?,
+        c => write!(f, "{c}")?,
+      }
+    }
+    Ok(())
+  }
+}
+
 impl fmt::Display for Value<'_> {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
     match self {
-      Value::TEXT(text) => write!(f, "\"{}\"", text),
+      Value::TEXT(text) => write!(f, "\"{}\"", EscapedText(text)),
       Value::INT(i) => write!(f, "{}", i),
       Value::UINT(ui) => write!(f, "{}", ui),
       Value::FLOAT(float) => write!(f, "{}", float),

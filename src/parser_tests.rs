@@ -583,4 +583,22 @@ reputon = {
       panic!("Expected PARSER error, got: {:?}", err);
     }
   }
+
+  #[test]
+  fn display_escapes_text_strings_so_they_parse_back() {
+    let input = r#"a = tstr .regexp "^\\d+$"
+b = "quote \" backslash \\ newline \n tab \t"
+"#;
+    let cddl = parse_ok(input);
+    let printed = cddl.to_string();
+    assert!(printed.contains(r#""^\\d+$""#), "{printed}");
+
+    let reparsed = parse_ok(&printed);
+    assert_eq!(reparsed.to_string(), printed);
+    let text = |cddl: &CDDL<'_>, i: usize| match &cddl.rules[i] {
+      Rule::Type { rule, .. } => rule.value.type_choices[0].type1.to_string(),
+      _ => unreachable!(),
+    };
+    assert_eq!(text(&reparsed, 1), text(&cddl, 1));
+  }
 }
